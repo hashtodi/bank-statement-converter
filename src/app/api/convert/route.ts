@@ -17,6 +17,8 @@
  */
 
 import { NextResponse } from "next/server";
+import { writeFile } from "fs/promises";
+import { join } from "path";
 import { extractBankStatement } from "@/lib/nanonets/client";
 import { parseMarkdownResponse } from "@/lib/parsers/markdown-parser";
 import { deduplicateTransactions } from "@/lib/parsers/dedup";
@@ -90,6 +92,18 @@ export async function POST(request: Request) {
       `[CONVERT] Received ${extraction.markdown.length} chars of markdown ` +
         `(${extraction.pagesProcessed} pages, ${extraction.processingTime.toFixed(1)}s)`
     );
+
+    // Write the full raw Nanonets response to a debug file.
+    // This lets us inspect exactly what the AI returned without
+    // scrolling through terminal logs. File is overwritten each time.
+    try {
+      const debugPath = join(process.cwd(), "debug-nanonets-response.md");
+      await writeFile(debugPath, extraction.markdown, "utf-8");
+      console.log(`[CONVERT] Full response saved to: debug-nanonets-response.md`);
+    } catch {
+      // Don't fail the request if debug file write fails
+      console.warn("[CONVERT] Could not write debug file");
+    }
 
     // Log a preview of the markdown content (first 500 chars)
     console.log(

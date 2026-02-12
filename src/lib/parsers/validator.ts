@@ -7,6 +7,7 @@
  * If a mismatch is found, it means either:
  * - A transaction was missed or duplicated during extraction.
  * - An amount was parsed incorrectly.
+ * - Two transactions were merged into one row by the AI.
  * - The bank uses a different balance calculation (rare).
  *
  * Mismatches are returned as warning strings, NOT errors.
@@ -27,7 +28,8 @@ const TOLERANCE = 0.02;
  * For each pair of consecutive transactions where both have a balance,
  * checks: balance[n] ≈ balance[n-1] - debit[n] + credit[n]
  *
- * Skips rows where balance, debit, or credit is null (can't validate).
+ * When a mismatch is found, provides a helpful hint about the likely cause
+ * (missing transaction worth X amount between rows Y and Z).
  *
  * @param transactions - Array of transactions in chronological order
  * @returns Array of warning strings (empty if all balances are consistent)
@@ -62,8 +64,24 @@ export function validateBalances(transactions: Transaction[]): string[] {
 
       // Only add detailed warnings for first few mismatches
       if (mismatchCount <= MAX_WARNINGS) {
+        // Calculate the gap — this hints at a missing transaction amount
+        const gap = actual - expected;
+        const gapAbs = Math.abs(gap);
+
+        // Build a helpful message explaining what likely happened
+        let hint = "";
+        if (gap < 0) {
+          // Balance is lower than expected → missing debit
+          hint = `Possible missing debit of ${gapAbs.toFixed(2)}`;
+        } else {
+          // Balance is higher than expected → missing credit
+          hint = `Possible missing credit of ${gapAbs.toFixed(2)}`;
+        }
+
         warnings.push(
-          `Balance mismatch at row ${i + 1}: expected ${expected.toFixed(2)}, got ${actual.toFixed(2)}`
+          `Balance mismatch between rows ${i} and ${i + 1}: ` +
+            `expected ${expected.toFixed(2)}, got ${actual.toFixed(2)}. ` +
+            hint
         );
       }
     }

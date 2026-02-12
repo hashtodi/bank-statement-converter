@@ -114,7 +114,24 @@ export function parseMarkdownResponse(markdown: string): StatementData {
     warnings.push("No transaction tables found in extraction output");
   }
 
-  console.log(`[MD-PARSER] Parsed ${allTransactions.length} total transactions`);
+  console.log(`[MD-PARSER] Raw rows from all tables: ${allTransactions.length}`);
+
+  // ---- Post-processing step 1: Merge description fragments ----
+  // Run AFTER all tables are combined so that fragments at page/table
+  // boundaries (last row of table N, first row of table N+1) get merged.
+  // A fragment row has description text but ALL amounts are null.
+  allTransactions = mergeDescriptionFragments(allTransactions);
+
+  // ---- Post-processing step 2: Fix missing spaces ----
+  // Nanonets sometimes concatenates multi-line text without spaces
+  // (e.g. "YES BANKLIMITE" instead of "YES BANK LIMITE").
+  // Insert spaces before known words that are stuck to preceding text.
+  allTransactions = allTransactions.map((txn) => ({
+    ...txn,
+    description: fixMissingSpaces(txn.description),
+  }));
+
+  console.log(`[MD-PARSER] After post-processing: ${allTransactions.length} transactions`);
 
   // Step 3: Extract metadata from non-table text
   const metadata = extractMetadata(markdown);
@@ -323,10 +340,9 @@ function parsePipeCells(line: string): string[] {
  * Parses a table (from either HTML or markdown) into Transaction objects.
  * Returns empty array if the table doesn't look like a transaction table.
  *
- * After initial parsing, runs a safety-net merge step:
- * If a row has description text but NO amounts (debit, credit, balance all null),
- * it's a multi-line description fragment. We merge its description into the
- * next transaction that has amounts, then remove the fragment.
+ * NOTE: Returns RAW transactions without merging description fragments.
+ * Fragment merging is done AFTER all tables are combined in parseMarkdownResponse,
+ * so that fragments at page/table boundaries get merged correctly.
  */
 function parseGenericTable(table: ParsedTable): Transaction[] {
   if (table.headers.length < 2) return [];
@@ -380,55 +396,164 @@ function parseGenericTable(table: ParsedTable): Transaction[] {
     });
   }
 
-  // ---- Safety-net merge step ----
-  // Some bank statements have multi-line descriptions that Nanonets may still
-  // split into separate rows despite our custom_instructions. A fragment row
-  // has description text but ALL amounts are null (no debit, credit, or balance).
-  // We merge its description into the NEXT row that has amounts.
-  return mergeDescriptionFragments(rawTransactions);
+  // Return raw transactions — fragment merging happens later in
+  // parseMarkdownResponse after all tables are combined.
+  return rawTransactions;
 }
 
 /**
- * Merges description-only rows (no amounts) into the next row that has amounts.
+ * Known prefixes that indicate the START of a new transaction.
+ * If a fragment's description begins with one of these, it is the
+ * first line of a new transaction (buffer for next amounts row).
+ * Otherwise it's a trailing continuation (append to previous row).
+ */
+const TRANSACTION_PREFIXES = [
+  "UPI/", "NEFT", "RTGS", "IMPS", "VSI/", "VIN/",
+  "VISA", "NET BANKING", "ATM", "POS", "ECS",
+];
+
+/**
+ * Checks if a description looks like the START of a new transaction.
+ * e.g. "UPI/paytmqr28100505/UPI/YES BANK" starts with "UPI/" → true.
+ *      "LIMITE/543439846029/..." does not match any prefix → false.
+ */
+function isTransactionStart(description: string): boolean {
+  const upper = description.toUpperCase();
+  return TRANSACTION_PREFIXES.some((prefix) => upper.startsWith(prefix));
+}
+
+/**
+ * Smart hybrid merge for description fragments (rows with no amounts).
  *
- * Example: ICICI statements wrap descriptions across 2-3 lines:
- *   Row 1: date="2025-03-09", desc="UPI/paytm/YES BANK", debit=null, credit=null, balance=null
- *   Row 2: date="2025-03-09", desc="LIMITE/5434.../ICI.../", debit=70, credit=null, balance=13379.97
+ * Nanonets splits multi-line descriptions into separate table rows.
+ * On page 1, a single ICICI transaction looks like this:
  *
- * After merge:
- *   Row 1: date="2025-03-09", desc="UPI/paytm/YES BANK LIMITE/5434.../ICI.../", debit=70, balance=13379.97
+ *   Row A: desc="UPI/paytm/YES BANK"          (no amounts — START fragment)
+ *   Row B: desc="LIMITE/543439.."  debit=70    (HAS amounts — middle)
+ *   Row C: desc="5ee8223ab/"                   (no amounts — TRAILING fragment)
+ *
+ * The correct merge combines all three into one transaction.
+ *
+ * Strategy for each fragment (no amounts):
+ *   1. If description starts with a known transaction prefix (UPI/, NEFT, etc.)
+ *      → It's the START of a new transaction → buffer for the next amounts row.
+ *   2. If description does NOT start with a known prefix
+ *      → It's a trailing continuation → extend buffer (if one exists)
+ *        or append to the previous completed row.
+ *
+ * When a row WITH amounts arrives:
+ *   → Prepend the buffer to its description, then push to the result.
  */
 function mergeDescriptionFragments(transactions: Transaction[]): Transaction[] {
   if (transactions.length === 0) return transactions;
 
   const merged: Transaction[] = [];
-  // Buffer to accumulate description fragments until we hit a row with amounts
-  let pendingDesc = "";
+  // Buffer accumulates fragments for the NEXT row with amounts.
+  // Fragments that start with a transaction prefix begin the buffer;
+  // continuation fragments extend it.
+  let buffer = "";
 
   for (const txn of transactions) {
     const hasAmounts = txn.debit !== null || txn.credit !== null || txn.balance !== null;
 
     if (!hasAmounts && txn.description) {
-      // This row is a description fragment — buffer it
-      // Add a space separator to avoid "YES BANKLIMITE" concatenation
-      pendingDesc += (pendingDesc ? " " : "") + txn.description;
+      // ---- Fragment row (no amounts) ----
+      if (isTransactionStart(txn.description)) {
+        // This fragment starts a NEW transaction (e.g. "UPI/paytm/YES BANK").
+        // If there's already a buffer, it was trailing text from the previous
+        // transaction — flush it to the last merged row before starting fresh.
+        if (buffer && merged.length > 0) {
+          merged[merged.length - 1].description += " " + buffer;
+        }
+        buffer = txn.description;
+      } else {
+        // This fragment is a continuation (e.g. "5ee8223ab/" or "/543403735963/...").
+        if (buffer) {
+          // Extend the current buffer (same transaction, next line).
+          buffer += " " + txn.description;
+        } else if (merged.length > 0) {
+          // No buffer — append to the last completed transaction
+          // (trailing continuation of a row that already has amounts).
+          merged[merged.length - 1].description += " " + txn.description;
+        } else {
+          // No buffer and no previous row — start a new buffer.
+          buffer = txn.description;
+        }
+      }
     } else {
-      // This row has amounts — prepend any buffered description
-      if (pendingDesc) {
-        txn.description = pendingDesc + " " + txn.description;
-        pendingDesc = "";
+      // ---- Row with amounts ----
+      // Prepend any buffered description to this row.
+      if (buffer) {
+        txn.description = buffer + " " + txn.description;
+        buffer = "";
       }
       merged.push(txn);
     }
   }
 
-  // Edge case: if the last rows were all fragments with no following transaction,
-  // don't silently drop them — log a warning
-  if (pendingDesc) {
-    console.warn(`[MD-PARSER] Dropped trailing description fragment: "${pendingDesc.slice(0, 80)}..."`);
+  // Flush any remaining buffer to the last merged row.
+  if (buffer && merged.length > 0) {
+    merged[merged.length - 1].description += " " + buffer;
+  } else if (buffer) {
+    console.warn(`[MD-PARSER] Dropped orphan fragment: "${buffer.slice(0, 80)}..."`);
   }
 
   return merged;
+}
+
+// ============================================================
+// Description post-processing: fix missing spaces
+// ============================================================
+
+/**
+ * Words that commonly start a new line in bank transaction descriptions.
+ * When Nanonets merges multi-line text, it sometimes glues these directly
+ * to the preceding text without a space.
+ *
+ * Examples of bad concatenation this fixes:
+ *   "YES BANKLIMITE"   → "YES BANK LIMITE"
+ *   "AXISBANK/5072"    → "AXIS BANK/5072"
+ *   "HDFC BANKLTD"     → "HDFC BANK LTD"
+ *   "INDUSINDBANKL"    → "INDUSIND BANKL"
+ *   "...TCS Rs0.00NEFT" → "...TCS Rs0.00 NEFT"
+ */
+const SPACE_BEFORE_WORDS = [
+  "BANK",     // Very common: "AXISBANK", "INDUSINDBANK"
+  "LIMITE",   // ICICI: "BANKLIMITE" (= "BANK LIMITE")
+  "LIMITED",  // "BANKLIMITED"
+  "LTD",      // "BANKLTD"
+  "PRIVATE",  // "BANKPRIVATE"
+  "NEFT",     // "...0.00NEFT-SCBL"
+  "RTGS",     // "...0.00RTGS-..."
+  "IMPS",     // "...0.00IMPS-..."
+  "UPI",      // "...0.00UPI/..."
+  "BRANCH",   // "...BANKBRANCH"
+];
+
+/**
+ * Inserts missing spaces in descriptions that were concatenated
+ * without spaces by Nanonets during multi-line text merging.
+ *
+ * Strategy: For each known word, if it appears directly after a
+ * letter (no space between), insert a space.
+ * e.g. "AXISBANK" → regex finds "S" immediately before "BANK" → "AXIS BANK"
+ *
+ * NOTE: No word boundary (\b) after the word because continuation text
+ * often starts immediately (e.g. "INDUSINDBANKL" where L is from the
+ * next line, not part of the word BANK). The leading letter check
+ * ([A-Za-z]) already prevents false matches at word boundaries.
+ */
+function fixMissingSpaces(description: string): string {
+  let fixed = description;
+
+  for (const word of SPACE_BEFORE_WORDS) {
+    // Match a letter directly before the known word (no space between).
+    // No trailing \b — allows matching "BANKL" (L is from next line).
+    const regex = new RegExp(`([A-Za-z])(${word})`, "g");
+    fixed = fixed.replace(regex, "$1 $2");
+  }
+
+  return fixed;
 }
 
 /**

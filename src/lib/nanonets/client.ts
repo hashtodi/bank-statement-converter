@@ -31,18 +31,27 @@ const API_BASE = "https://extraction-api.nanonets.com/api/v1/extract";
  * - Currency symbols: Removed so normalizeAmount gets clean numbers.
  */
 const BANK_STATEMENT_INSTRUCTIONS = [
-  "This is a bank statement. Extract all transactions accurately.",
+  // Core task
+  "This is a bank statement. Extract ALL transactions accurately.",
+  // Date normalization — prevents DD-MM vs MM-DD ambiguity
   "Format ALL dates in YYYY-MM-DD format (e.g., 2026-01-15).",
-  "Use these exact column headers for transaction tables: Date, Description, Debit, Credit, Balance.",
+  // Standard column headers — our parser matches these keywords
+  "Use these exact column headers: Date, Description, Debit, Credit, Balance.",
+  // Single Amount column handling — some banks use one column
   "If the statement has a single Amount column instead of separate Debit/Credit, split it into Debit and Credit columns based on transaction type.",
+  // Clean numeric values
   "Remove currency symbols from all amounts. Use plain numbers with two decimal places.",
-  // KEY: Merge multi-line descriptions into a single row.
-  // Many banks (e.g. ICICI) wrap transaction descriptions across 2-3 physical
-  // lines in the PDF. Without this instruction, each line becomes a separate
-  // table row, causing orphan rows with no amounts and lost description text.
-  "Each transaction MUST be exactly one table row containing a Date, Description, and a Balance value.",
-  "If a transaction description spans multiple lines in the PDF, combine all lines into a single Description separated by spaces.",
-  "Never output a table row without a Balance value — that means it is a continuation of the previous transaction and must be merged.",
+  // KEY RULE 1: One transaction = one row.
+  // Many banks (e.g. ICICI) wrap descriptions across 2-3 physical lines.
+  // Without this, each line becomes a separate row causing orphan rows.
+  "Each transaction MUST be exactly one table row with a Date, Description, and a Balance value.",
+  "If a description spans multiple lines in the PDF, combine all lines into a single Description separated by SPACES.",
+  "Never output a row without a Balance — merge it into the adjacent transaction.",
+  // KEY RULE 2: Never merge SEPARATE transactions into one row.
+  // The AI sometimes concatenates two adjacent transactions into one cell,
+  // losing one transaction's amounts entirely.
+  "CRITICAL: Never combine two DIFFERENT transactions into a single row. Each transaction in the bank statement has its own unique Balance value and must be a separate row.",
+  "If two consecutive transactions appear on the same line in the PDF, they are STILL separate transactions and must be output as separate rows.",
 ].join(" ");
 
 /**
