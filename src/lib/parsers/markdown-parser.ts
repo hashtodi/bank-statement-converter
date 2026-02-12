@@ -322,6 +322,11 @@ function parsePipeCells(line: string): string[] {
 /**
  * Parses a table (from either HTML or markdown) into Transaction objects.
  * Returns empty array if the table doesn't look like a transaction table.
+ *
+ * After initial parsing, runs a safety-net merge step:
+ * If a row has description text but NO amounts (debit, credit, balance all null),
+ * it's a multi-line description fragment. We merge its description into the
+ * next transaction that has amounts, then remove the fragment.
  */
 function parseGenericTable(table: ParsedTable): Transaction[] {
   if (table.headers.length < 2) return [];
@@ -338,8 +343,8 @@ function parseGenericTable(table: ParsedTable): Transaction[] {
   // Must have at least a date column to be a transaction table
   if (dateIdx === -1) return [];
 
-  // Parse each data row
-  const transactions: Transaction[] = [];
+  // Parse each data row into raw transactions
+  const rawTransactions: Transaction[] = [];
 
   for (const cells of table.rows) {
     if (cells.length < 2) continue;
@@ -366,7 +371,7 @@ function parseGenericTable(table: ParsedTable): Transaction[] {
     const creditStr = safeGet(cells, creditIdx);
     const balanceStr = safeGet(cells, balanceIdx);
 
-    transactions.push({
+    rawTransactions.push({
       date: normalizeDate(dateStr.trim()),
       description: (descStr || "").trim(),
       debit: normalizeAmount(debitStr),
@@ -375,7 +380,55 @@ function parseGenericTable(table: ParsedTable): Transaction[] {
     });
   }
 
-  return transactions;
+  // ---- Safety-net merge step ----
+  // Some bank statements have multi-line descriptions that Nanonets may still
+  // split into separate rows despite our custom_instructions. A fragment row
+  // has description text but ALL amounts are null (no debit, credit, or balance).
+  // We merge its description into the NEXT row that has amounts.
+  return mergeDescriptionFragments(rawTransactions);
+}
+
+/**
+ * Merges description-only rows (no amounts) into the next row that has amounts.
+ *
+ * Example: ICICI statements wrap descriptions across 2-3 lines:
+ *   Row 1: date="2025-03-09", desc="UPI/paytm/YES BANK", debit=null, credit=null, balance=null
+ *   Row 2: date="2025-03-09", desc="LIMITE/5434.../ICI.../", debit=70, credit=null, balance=13379.97
+ *
+ * After merge:
+ *   Row 1: date="2025-03-09", desc="UPI/paytm/YES BANK LIMITE/5434.../ICI.../", debit=70, balance=13379.97
+ */
+function mergeDescriptionFragments(transactions: Transaction[]): Transaction[] {
+  if (transactions.length === 0) return transactions;
+
+  const merged: Transaction[] = [];
+  // Buffer to accumulate description fragments until we hit a row with amounts
+  let pendingDesc = "";
+
+  for (const txn of transactions) {
+    const hasAmounts = txn.debit !== null || txn.credit !== null || txn.balance !== null;
+
+    if (!hasAmounts && txn.description) {
+      // This row is a description fragment — buffer it
+      // Add a space separator to avoid "YES BANKLIMITE" concatenation
+      pendingDesc += (pendingDesc ? " " : "") + txn.description;
+    } else {
+      // This row has amounts — prepend any buffered description
+      if (pendingDesc) {
+        txn.description = pendingDesc + " " + txn.description;
+        pendingDesc = "";
+      }
+      merged.push(txn);
+    }
+  }
+
+  // Edge case: if the last rows were all fragments with no following transaction,
+  // don't silently drop them — log a warning
+  if (pendingDesc) {
+    console.warn(`[MD-PARSER] Dropped trailing description fragment: "${pendingDesc.slice(0, 80)}..."`);
+  }
+
+  return merged;
 }
 
 /**

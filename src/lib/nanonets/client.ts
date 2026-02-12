@@ -36,7 +36,13 @@ const BANK_STATEMENT_INSTRUCTIONS = [
   "Use these exact column headers for transaction tables: Date, Description, Debit, Credit, Balance.",
   "If the statement has a single Amount column instead of separate Debit/Credit, split it into Debit and Credit columns based on transaction type.",
   "Remove currency symbols from all amounts. Use plain numbers with two decimal places.",
-  "Do not skip or merge any transactions. Extract every single row.",
+  // KEY: Merge multi-line descriptions into a single row.
+  // Many banks (e.g. ICICI) wrap transaction descriptions across 2-3 physical
+  // lines in the PDF. Without this instruction, each line becomes a separate
+  // table row, causing orphan rows with no amounts and lost description text.
+  "Each transaction MUST be exactly one table row containing a Date, Description, and a Balance value.",
+  "If a transaction description spans multiple lines in the PDF, combine all lines into a single Description separated by spaces.",
+  "Never output a table row without a Balance value — that means it is a continuation of the previous transaction and must be merged.",
 ].join(" ");
 
 /**
