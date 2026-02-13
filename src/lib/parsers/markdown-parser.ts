@@ -59,6 +59,16 @@ const BALANCE_KEYWORDS = [
   "available balance",
 ];
 
+/** Keywords that indicate a single "amount" column (used with a type column) */
+const AMOUNT_KEYWORDS = [
+  "amount", "transaction amount",
+];
+
+/** Keywords that indicate a "type" column (DR/CR indicator) */
+const TYPE_KEYWORDS = [
+  "type", "transaction type", "dr/cr", "cr/dr",
+];
+
 // ============================================================
 // Main parsing function
 // ============================================================
@@ -356,6 +366,17 @@ function parseGenericTable(table: ParsedTable): Transaction[] {
   const creditIdx = findColumnIndex(headerLower, CREDIT_KEYWORDS);
   const balanceIdx = findColumnIndex(headerLower, BALANCE_KEYWORDS);
 
+  // Detect single Amount + Type column pattern.
+  // Some banks (e.g. older ICICI statements) use one "Amount" column
+  // with a separate "Type" column containing "DR" or "CR".
+  const amountIdx = findColumnIndex(headerLower, AMOUNT_KEYWORDS);
+  const typeIdx = findColumnIndex(headerLower, TYPE_KEYWORDS);
+  const useSingleAmountMode = amountIdx !== -1 && debitIdx === -1 && creditIdx === -1;
+
+  if (useSingleAmountMode) {
+    console.log(`[MD-PARSER]   Using single Amount+Type mode (amountIdx=${amountIdx}, typeIdx=${typeIdx})`);
+  }
+
   // Must have at least a date column to be a transaction table
   if (dateIdx === -1) return [];
 
@@ -383,15 +404,35 @@ function parseGenericTable(table: ParsedTable): Transaction[] {
       continue;
     }
 
-    const debitStr = safeGet(cells, debitIdx);
-    const creditStr = safeGet(cells, creditIdx);
+    let debit: number | null = null;
+    let credit: number | null = null;
+
+    if (useSingleAmountMode) {
+      // Single Amount + Type pattern: read the amount, then check the
+      // Type column to determine if it's a debit or credit.
+      const amount = normalizeAmount(safeGet(cells, amountIdx));
+      const typeStr = safeGet(cells, typeIdx).trim().toUpperCase();
+
+      // "DR" = debit (withdrawal), "CR" = credit (deposit)
+      if (typeStr.includes("CR")) {
+        credit = amount;
+      } else {
+        // Default to debit if type is "DR" or unclear
+        debit = amount;
+      }
+    } else {
+      // Standard Debit/Credit columns
+      debit = normalizeAmount(safeGet(cells, debitIdx));
+      credit = normalizeAmount(safeGet(cells, creditIdx));
+    }
+
     const balanceStr = safeGet(cells, balanceIdx);
 
     rawTransactions.push({
       date: normalizeDate(dateStr.trim()),
       description: (descStr || "").trim(),
-      debit: normalizeAmount(debitStr),
-      credit: normalizeAmount(creditStr),
+      debit,
+      credit,
       balance: normalizeAmount(balanceStr),
     });
   }
@@ -558,16 +599,31 @@ function fixMissingSpaces(description: string): string {
 
 /**
  * Finds the index of a column matching any keyword.
- * Uses both exact match and "includes" for flexibility.
+ *
+ * Three-pass matching strategy:
+ *   1. Exact match (header === keyword)
+ *   2. Word-boundary match (keyword appears as a whole word in the header)
+ *   3. Includes match (keyword appears anywhere) — ONLY for keywords >= 4 chars.
+ *      Short keywords like "cr" and "dr" are excluded from includes-matching
+ *      because they cause false positives (e.g. "description" contains "cr").
  */
 function findColumnIndex(headers: string[], keywords: string[]): number {
-  // First pass: exact match
+  // Pass 1: exact match (most reliable)
   for (const keyword of keywords) {
     const idx = headers.findIndex((h) => h === keyword);
     if (idx !== -1) return idx;
   }
-  // Second pass: includes match
+  // Pass 2: word-boundary match (keyword as a whole word)
+  // e.g. "debit amount" matches "debit" but "description" does NOT match "cr"
   for (const keyword of keywords) {
+    const wordRegex = new RegExp(`\\b${keyword}\\b`, "i");
+    const idx = headers.findIndex((h) => wordRegex.test(h));
+    if (idx !== -1) return idx;
+  }
+  // Pass 3: includes match — only for keywords 4+ chars long.
+  // Short keywords (cr, dr) are too ambiguous for substring matching.
+  for (const keyword of keywords) {
+    if (keyword.length < 4) continue;
     const idx = headers.findIndex((h) => h.includes(keyword));
     if (idx !== -1) return idx;
   }
